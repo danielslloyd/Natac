@@ -60,6 +60,9 @@
     <span id="brushRadiusLabel">45</span>
   </div>
 
+  <h2 id="displayHead" style="display:none">Display</h2>
+  <div class="row" id="displayOpts"></div>
+
   <h2>How this editor works</h2>
   <div id="hint"></div>
 
@@ -84,6 +87,8 @@
 import {
   generateHexMap, generateHexishMap, buildHexishFromPoints, relaxPointsInRadius, addPoint
 } from './core/map.js';
+import { buildContours, traceContourPath, defaultInset } from './core/contours.js';
+import { makeIsoView, buildIsoScene } from './core/iso3d.js';
 import { dist, SeededRandom, makeBlobField } from './core/util.js';
 import { serializeMap, deserializeMap } from './core/serialize.js';
 import { randomizeTerrain, TERRAIN } from './games/civ.js';
@@ -103,6 +108,16 @@ let paintTerrain = 'plains'; // civ
 let flattenValue = 3;        // hexiso
 let levelBrushFirstTile = null;  // hexiso: level brush memory
 let colorFade = 0.8;         // hexiso: parameterized fade for gradient coloring
+
+// hexiso display settings (persisted, shared with the game page)
+const ISO_DEFAULTS = { view: '2d', style: 'curved', insetScale: 1, rotation: -32, tilt: 0.55, zStep: 9, light: -125 };
+let isoUI = { ...ISO_DEFAULTS };
+try { isoUI = { ...ISO_DEFAULTS, ...JSON.parse(localStorage.getItem('hexwar:isoUI') || '{}') }; } catch (e) { /* ignore */ }
+const saveIsoUI = () => localStorage.setItem('hexwar:isoUI', JSON.stringify(isoUI));
+let contourCache = null;   // { map, inset, stamp, paths }
+let elevStamp = 0;         // bumped on every elevation edit
+let lastScene = null;      // 3D pick data
+const is3D = () => variant === 'hexiso' && isoUI.view === '3d';
 
 const ELEVATION_MIN = -2;
 const ELEVATION_MAX = 20;
@@ -149,9 +164,11 @@ function W2S(p) { return [p[0] * view.scale + view.x, p[1] * view.scale + view.y
 function S2W(x, y) { return [(x - view.x) / view.scale, (y - view.y) / view.scale]; }
 
 function fitView() {
-  const w = canvas.clientWidth, h = canvas.clientHeight;
   let minX, minY, maxX, maxY;
-  if (map.kind === 'hexish') {
+  if (is3D()) {
+    const scene = buildIsoScene(map, id => map.tile(id).props.elevation, currentIsoView());
+    [minX, minY, maxX, maxY] = scene.bounds;
+  } else if (map.kind === 'hexish') {
     const r = map.meta.radius;
     minX = -r; minY = -r; maxX = r; maxY = r;
   } else {
@@ -161,6 +178,7 @@ function fitView() {
       minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
     }
   }
+  const w = canvas.clientWidth, h = canvas.clientHeight;
   const pad = 30;
   view.scale = Math.min((w - pad * 2) / (maxX - minX), (h - pad * 2) / (maxY - minY));
   view.x = w / 2 - (minX + maxX) / 2 * view.scale;
@@ -174,6 +192,12 @@ function resize() {
   draw();
 }
 new ResizeObserver(resize).observe(canvas);
+window.addEventListener('resize', resize);
+// some embedded browsers miss the initial ResizeObserver tick — poll until sized
+const sizePoll = setInterval(() => {
+  if (canvas.width === 0 && canvas.clientWidth > 0) resize();
+  if (canvas.width > 0) clearInterval(sizePoll);
+}, 200);
 
 // ── rendering ────────────────────────────────────────────────────────────
 
@@ -186,26 +210,80 @@ function drawPolygon(poly, fill, stroke, lineWidth = 1) {
 }
 
 function drawIsoLines() {
-  for (const [a, b] of map.allEdges()) {
-    const ea = map.tile(a).props.elevation, eb = map.tile(b).props.elevation;
-    const n = Math.abs(ea - eb);
-    if (!n) continue;
-    const low = ea < eb ? a : b;
-    const [p1, p2] = map.sharedEdge(a, b);
-    const mid = [(p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2];
-    const c = map.tile(low).center;
-    let dx = c[0] - mid[0], dy = c[1] - mid[1];
-    const len = Math.hypot(dx, dy) || 1; dx /= len; dy /= len;
-    ctx.strokeStyle = '#8a6d4f';
-    for (let k = 1; k <= Math.min(n, 5); k++) {
-      const off = k * 2.4, trim = 0.10 + k * 0.05;
-      const a1 = [p1[0] + (p2[0] - p1[0]) * trim + dx * off, p1[1] + (p2[1] - p1[1]) * trim + dy * off];
-      const a2 = [p2[0] + (p1[0] - p2[0]) * trim + dx * off, p2[1] + (p1[1] - p2[1]) * trim + dy * off];
-      const cp = [mid[0] + dx * (off + 3.4), mid[1] + dy * (off + 3.4)];
-      const s1 = W2S(a1), s2 = W2S(a2), sc = W2S(cp);
-      ctx.lineWidth = k === n ? 1.4 : 1;
-      ctx.beginPath(); ctx.moveTo(s1[0], s1[1]); ctx.quadraticCurveTo(sc[0], sc[1], s2[0], s2[1]); ctx.stroke();
+  // continuous topo-style contour lines that can never cross (core/contours.js)
+  const inset = defaultInset(map) * isoUI.insetScale;
+  if (!contourCache || contourCache.map !== map || contourCache.inset !== inset
+      || contourCache.stamp !== elevStamp) {
+    contourCache = {
+      map, inset, stamp: elevStamp,
+      paths: buildContours(map, id => map.tile(id).props.elevation, { inset })
+    };
+  }
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  const mode = isoUI.style === 'boxes' ? 'straight' : 'curved';
+  for (const p of contourCache.paths) {
+    const major = (p.level + 0.5) % 5 === 0;
+    ctx.strokeStyle = major ? '#5e4327' : '#8a6d4f';
+    ctx.lineWidth = major ? 1.8 : 1;
+    traceContourPath(ctx, p.points, p.closed, mode, W2S);
+    ctx.stroke();
+  }
+}
+
+// ── 3D isometric preview (hexiso) — sculpt directly on the terrain ────────
+
+function currentIsoView() {
+  return makeIsoView({
+    rotation: isoUI.rotation * Math.PI / 180,
+    tilt: isoUI.tilt,
+    zStep: isoUI.zStep,
+    lightAngle: isoUI.light * Math.PI / 180
+  });
+}
+
+function shadeHexColor(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  const ch = v => Math.max(0, Math.min(255, Math.round(v * f)));
+  return `rgb(${ch((n >> 16) & 255)},${ch((n >> 8) & 255)},${ch(n & 255)})`;
+}
+
+function fillIsoPoly(poly, fill, stroke, lw = 1) {
+  ctx.beginPath();
+  poly.forEach((p, i) => { const s = W2S(p); i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1]); });
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+
+function draw3D() {
+  const view3 = currentIsoView();
+  const scene = buildIsoScene(map, id => map.tile(id).props.elevation, view3);
+  lastScene = { scene };
+  const brushR = brushRadiusWorld();
+  for (const id of scene.order) {
+    const t = map.tile(id), entry = scene.tiles.get(id);
+    for (const wall of entry.walls) {
+      const b = 0.58 + 0.42 * wall.shade;
+      fillIsoPoly(wall.poly, shadeHexColor('#c4b294', b), shadeHexColor('#c4b294', b * 0.8), 1);
+      if (wall.strata.length && view.scale * isoUI.zStep > 3.5) {
+        ctx.strokeStyle = 'rgba(94,72,48,.35)'; ctx.lineWidth = 1;
+        for (const [p, q] of wall.strata) {
+          const s1 = W2S(p), s2 = W2S(q);
+          ctx.beginPath(); ctx.moveTo(s1[0], s1[1]); ctx.lineTo(s2[0], s2[1]); ctx.stroke();
+        }
+      }
     }
+    fillIsoPoly(entry.top, elevationColor(t.props.elevation), '#8f8878', 1);
+    if (dist(t.center, hoverWorld) <= brushR) {
+      fillIsoPoly(entry.top, 'rgba(43,108,176,.15)', 'rgba(43,108,176,.6)', 1.2);
+    }
+  }
+  // elevation labels on top faces
+  ctx.fillStyle = 'rgba(60,50,40,.75)'; ctx.font = '9px ui-monospace, monospace'; ctx.textAlign = 'center';
+  for (const id of scene.order) {
+    const t = map.tile(id), entry = scene.tiles.get(id);
+    const s = W2S(view3.project(t.center, entry.zTop));
+    ctx.fillText(t.props.elevation, s[0], s[1] + 3);
   }
 }
 
@@ -238,6 +316,8 @@ function draw() {
   const w = canvas.clientWidth, h = canvas.clientHeight;
   ctx.clearRect(0, 0, w, h);
   if (!map) return;
+
+  if (is3D()) { draw3D(); renderTileInfo(); return; }
 
   if (map.kind === 'hexish') {
     const c = W2S([0, 0]);
@@ -364,6 +444,47 @@ function renderNewMapOpts() {
   }
 }
 
+function renderDisplayOpts() {
+  const holder = $('displayOpts');
+  const head = $('displayHead');
+  holder.innerHTML = '';
+  const show = variant === 'hexiso';
+  head.style.display = show ? '' : 'none';
+  if (!show) return;
+  const sel = (id, opts, val) => `<select id="${id}">` +
+    opts.map(([v, l]) => `<option value="${v}"${v === val ? ' selected' : ''}>${l}</option>`).join('') + '</select>';
+  const slider = (id, min, max, step, val, w) =>
+    `<input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}" style="width:${w}px">`;
+  let html = `<label>view ${sel('isoViewSel', [['2d', '2D map'], ['3d', '3D isometric']], isoUI.view)}</label>`;
+  if (isoUI.view === '2d') {
+    html += `<label>iso lines ${sel('isoStyleSel', [['curved', 'curved'], ['boxes', 'straight']], isoUI.style)}</label>
+      <label>line area ${slider('isoInset', 0.5, 2, 0.05, isoUI.insetScale, 70)}</label>`;
+  } else {
+    html += `<label>rotate ${slider('isoRot', -180, 180, 1, isoUI.rotation, 80)}</label>
+      <label>tilt ${slider('isoTilt', 0.2, 1, 0.05, isoUI.tilt, 60)}</label>
+      <label>height ${slider('isoZ', 2, 20, 1, isoUI.zStep, 60)}</label>
+      <label>light ${slider('isoLight', -180, 180, 1, isoUI.light, 60)}</label>`;
+  }
+  holder.innerHTML = html;
+  $('isoViewSel').onchange = () => {
+    isoUI.view = $('isoViewSel').value; saveIsoUI(); renderDisplayOpts();
+    if (map) { fitView(); draw(); }
+  };
+  if ($('isoStyleSel')) $('isoStyleSel').onchange = () => {
+    isoUI.style = $('isoStyleSel').value; saveIsoUI(); draw();
+  };
+  if ($('isoInset')) $('isoInset').oninput = () => {
+    isoUI.insetScale = Number($('isoInset').value); saveIsoUI(); draw();
+  };
+  for (const [id, key, refit] of [['isoRot', 'rotation', true], ['isoTilt', 'tilt', true],
+                                  ['isoZ', 'zStep', true], ['isoLight', 'light', false]]) {
+    if ($(id)) $(id).oninput = () => {
+      isoUI[key] = Number($(id).value); saveIsoUI();
+      if (map) { if (refit) fitView(); draw(); }
+    };
+  }
+}
+
 // Fills every tile's elevation from a seeded blob-noise field, in [MIN, MAX].
 // Works for either geometry: worldR comes from the map's own meta.
 function applyElevationNoise(map, seed) {
@@ -376,6 +497,7 @@ function applyElevationNoise(map, seed) {
     const val = Math.round(field(t.center[0], t.center[1]) * (ELEVATION_MAX - ELEVATION_MIN) + ELEVATION_MIN);
     t.props.elevation = Math.max(ELEVATION_MIN, Math.min(ELEVATION_MAX, val));
   }
+  elevStamp++;
 }
 
 function newMap() {
@@ -587,6 +709,7 @@ function applyHexisoTool(p) {
       else if (tool === 'flatten') t.props.elevation = flattenValue;
     }
   }
+  elevStamp++;
 }
 
 function applyCivTool(p) {
@@ -606,6 +729,7 @@ function switchVariantSilently(v) {
   $('hint').textContent = HINTS[v];
   tool = null;
   renderNewMapOpts();
+  renderDisplayOpts();
 }
 
 function switchVariant(v) {
@@ -671,10 +795,19 @@ function setStatus(msg) { $('status').textContent = msg; }
 
 // ── interaction ──────────────────────────────────────────────────────────
 
+/** In 3D the brush works on the picked tile's center; in 2D on the raw point. */
+function brushPoint(isoPt) {
+  if (!is3D()) return isoPt;
+  if (!lastScene) return null;
+  const id = lastScene.scene.pick(isoPt);
+  return id >= 0 ? [...map.tile(id).center] : null;
+}
+
 canvas.addEventListener('mousedown', ev => {
   const rect = canvas.getBoundingClientRect();
-  const wp = S2W(ev.clientX - rect.left, ev.clientY - rect.top);
+  const wp = brushPoint(S2W(ev.clientX - rect.left, ev.clientY - rect.top));
   if (ev.button === 0) {
+    if (!wp) return;
     if (variant === 'stretch' && tool === 'line') {
       linePoints = [wp];
     } else {
@@ -688,7 +821,7 @@ canvas.addEventListener('mousedown', ev => {
 });
 window.addEventListener('mousemove', ev => {
   const rect = canvas.getBoundingClientRect();
-  hoverWorld = S2W(ev.clientX - rect.left, ev.clientY - rect.top);
+  hoverWorld = brushPoint(S2W(ev.clientX - rect.left, ev.clientY - rect.top)) || hoverWorld;
   if (panning && panFrom) {
     view.x += ev.clientX - panFrom.x; view.y += ev.clientY - panFrom.y;
     panFrom = { x: ev.clientX, y: ev.clientY };

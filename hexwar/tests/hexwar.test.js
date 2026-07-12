@@ -5,6 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { generateHexMap, generateHexishMap, TileMap } from '../core/map.js';
+import { buildContours, defaultInset } from '../core/contours.js';
+import { SeededRandom } from '../core/util.js';
 import { Game } from '../core/engine.js';
 import { lineOfSight } from '../core/los.js';
 import { createGame, RULESETS } from '../games/index.js';
@@ -103,6 +105,61 @@ test('sharedEdge returns a real segment for adjacent tiles', () => {
   const [p1, p2] = map.sharedEdge(t.id, t.neighbors[0]);
   const len = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
   assert.ok(len > 1, 'shared edge should have real length');
+});
+
+// ── contour lines ───────────────────────────────────────────────────────────
+
+test('contours: iso lines never cross, even on worst-case random cliffs', () => {
+  const cases = [
+    [generateHexMap({ radius: 5, hexSize: 26 }), 6],
+    [generateHexishMap({ tileCount: 150, radius: 300, seed: 7, smoothing: 0.6 }), 5],
+    [generateHexishMap({ tileCount: 300, radius: 300, seed: 3, smoothing: 0.3 }), 20]
+  ];
+  const strictCross = (a1, a2, b1, b2) => {
+    const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const d1 = cr(a1, a2, b1), d2 = cr(a1, a2, b2), d3 = cr(b1, b2, a1), d4 = cr(b1, b2, a2);
+    return ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9))
+        && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9));
+  };
+  for (const [map, maxE] of cases) {
+    const rng = new SeededRandom(42);
+    for (const t of map.tiles) t.props.elevation = rng.nextInt(0, maxE);
+    const paths = buildContours(map, id => map.tile(id).props.elevation, { inset: defaultInset(map) });
+    assert.ok(paths.length > 0);
+    const segs = [];
+    for (const p of paths) {
+      const n = p.points.length;
+      for (const pt of p.points) assert.ok(isFinite(pt[0]) && isFinite(pt[1]));
+      for (let i = 0; i < (p.closed ? n : n - 1); i++) segs.push([p.points[i], p.points[(i + 1) % n]]);
+    }
+    let crossings = 0;
+    for (let i = 0; i < segs.length; i++) {
+      for (let j = i + 1; j < segs.length; j++) {
+        if (strictCross(segs[i][0], segs[i][1], segs[j][0], segs[j][1])) crossings++;
+      }
+    }
+    assert.equal(crossings, 0, `${map.kind} map: contour segments must never cross`);
+  }
+});
+
+test('contours: a straight 3-level cliff yields one open path per level', () => {
+  const map = generateHexMap({ radius: 4, hexSize: 26 });
+  for (const t of map.tiles) t.props.elevation = t.center[0] > 1 ? 3 : 0;
+  const paths = buildContours(map, id => map.tile(id).props.elevation, { inset: 5 });
+  assert.deepEqual(paths.map(p => p.level).sort(), [0.5, 1.5, 2.5]);
+  for (const p of paths) assert.equal(p.closed, false, 'cliff contours end at the map boundary');
+});
+
+test('contours: an isolated one-hex hill yields closed rings around it', () => {
+  const map = generateHexMap({ radius: 4, hexSize: 26 });
+  for (const t of map.tiles) t.props.elevation = 0;
+  map.tiles.find(t => t.axial.q === 0 && t.axial.r === 0).props.elevation = 2;
+  const paths = buildContours(map, id => map.tile(id).props.elevation, { inset: 5 });
+  assert.equal(paths.length, 2);
+  for (const p of paths) {
+    assert.ok(p.closed, 'hill contours are closed loops');
+    assert.equal(p.points.length, 12, '6 edge boxes x 2 cap points');
+  }
 });
 
 // ── engine: a tiny hand-built ruleset for precise assertions ────────────────

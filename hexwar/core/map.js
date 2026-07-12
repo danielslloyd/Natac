@@ -275,6 +275,70 @@ export function sampleBlueNoisePoints(rng, { tileCount = 120, radius = 300, dens
   return points;
 }
 
+/** Area-weighted centroid of a polygon; falls back to the vertex mean when degenerate. */
+export function polygonCentroid(pts) {
+  let a = 0, cx = 0, cy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i], [x2, y2] = pts[(i + 1) % pts.length];
+    const cross = x1 * y2 - x2 * y1;
+    a += cross; cx += (x1 + x2) * cross; cy += (y1 + y2) * cross;
+  }
+  if (Math.abs(a) < 1e-9) {
+    let sx = 0, sy = 0;
+    for (const [x, y] of pts) { sx += x; sy += y; }
+    return [sx / pts.length, sy / pts.length];
+  }
+  return [cx / (3 * a), cy / (3 * a)];
+}
+
+export function polygonArea(pts) {
+  let a = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x1, y1] = pts[i], [x2, y2] = pts[(i + 1) % pts.length];
+    a += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(a) / 2;
+}
+
+/** Sutherland–Hodgman clip of a polygon to the origin disc (approximated by a 48-gon). */
+function clipToDisc(poly, radius, sides = 48) {
+  let out = poly;
+  for (let k = 0; k < sides && out.length; k++) {
+    const a0 = (k / sides) * Math.PI * 2, a1 = ((k + 1) / sides) * Math.PI * 2;
+    const px = Math.cos(a0) * radius, py = Math.sin(a0) * radius;
+    const ex = Math.cos(a1) * radius - px, ey = Math.sin(a1) * radius - py;
+    const side = ([x, y]) => ex * (y - py) - ey * (x - px); // >= 0 inside (48-gon is CCW)
+    const cut = (a, b) => {
+      const sa = side(a), t = sa / (sa - side(b));
+      return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    };
+    const next = [];
+    for (let i = 0; i < out.length; i++) {
+      const prev = out[(i + out.length - 1) % out.length], cur = out[i];
+      const pIn = side(prev) >= 0, cIn = side(cur) >= 0;
+      if (cIn) { if (!pIn) next.push(cut(prev, cur)); next.push(cur); }
+      else if (pIn) next.push(cut(prev, cur));
+    }
+    out = next;
+  }
+  return out;
+}
+
+/**
+ * Centroid of a Voronoi cell as it will actually look on the map: clipped to
+ * the crop disc. Relaxing toward THIS centroid keeps boundary points tucked
+ * inside the circle (relaxing toward the raw square-clipped cell drags them
+ * out toward the bounding box corners — the old boundary raggedness).
+ */
+function cellCentroid(cell, radius) {
+  const r2 = radius * radius;
+  let needsClip = false;
+  for (const [x, y] of cell) if (x * x + y * y > r2) { needsClip = true; break; }
+  const poly = needsClip ? clipToDisc(cell, radius) : cell;
+  if (poly.length < 3) return null;
+  return polygonCentroid(poly);
+}
+
 /** Damped Lloyd relaxation over the whole point set (keeps density gradients, evens shapes). */
 export function dampedLloydRelax(points, radius, iterations = 2, damping = 0.35) {
   let pts = points;
@@ -282,14 +346,111 @@ export function dampedLloydRelax(points, radius, iterations = 2, damping = 0.35)
     const { voronoi } = computeVoronoi(pts, radius);
     const next = [];
     for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
       const cell = voronoi.cellPolygon(i);
-      if (!cell) { next.push(pts[i]); continue; }
-      let cx = 0, cy = 0;
-      for (const [x, y] of cell) { cx += x; cy += y; }
-      cx /= cell.length; cy /= cell.length;
-      next.push([pts[i][0] + (cx - pts[i][0]) * damping, pts[i][1] + (cy - pts[i][1]) * damping]);
+      if (!cell || Math.hypot(p[0], p[1]) > radius) { next.push(p); continue; }
+      const c = cellCentroid(cell, radius);
+      if (!c) { next.push(p); continue; }
+      next.push([p[0] + (c[0] - p[0]) * damping, p[1] + (c[1] - p[1]) * damping]);
     }
     pts = next;
+  }
+  return pts;
+}
+
+/**
+ * Targeted cleanup passes on top of Lloyd relaxation (the delaunay-viz.html
+ * recipe). Each pass:
+ *   1. merges awkward interior cells (4 or fewer neighbors — the squarish
+ *      slivers plain Lloyd never fixes) into their nearest neighbor, then
+ *      relaxes the 2-ring around each merge at full strength;
+ *   2. finds interior cells whose area is an outlier vs. the median and
+ *      relaxes them and their 1-ring straight onto their cell centroids.
+ * Stops early once no cell needs either fix. Merging removes a point per
+ * merge, so the final tile count can dip slightly below the request.
+ */
+export function refineHexishPoints(points, radius, {
+  passes = 8, minAreaRatio = 0.72, maxAreaRatio = 1.32, cropFactor = 0.97
+} = {}) {
+  let pts = points.map(p => [p[0], p[1]]);
+  const crop = radius * cropFactor;
+
+  const fullRelax = (list, voronoi, ring) => {
+    // expand by `ring` neighbor hops
+    const set = new Set(list);
+    for (let hop = 0; hop < ring; hop++) {
+      for (const i of [...set]) for (const n of voronoi.neighbors(i)) set.add(n);
+    }
+    for (const i of set) {
+      const p = pts[i];
+      if (Math.hypot(p[0], p[1]) > radius) continue;
+      const cell = voronoi.cellPolygon(i);
+      if (!cell) continue;
+      const c = cellCentroid(cell, radius);
+      if (c) pts[i] = c;
+    }
+  };
+
+  for (let pass = 0; pass < passes; pass++) {
+    let { voronoi } = computeVoronoi(pts, radius);
+
+    const isInterior = i => {
+      const cell = voronoi.cellPolygon(i);
+      if (!cell) return false;
+      for (const [x, y] of cell) if (Math.hypot(x, y) > crop) return false;
+      return true;
+    };
+
+    // -- step 1: merge squarish interior cells into their nearest neighbor --
+    const used = new Set();
+    const mergeInto = new Map(); // victim index -> midpoint owner index
+    for (let i = 0; i < pts.length; i++) {
+      if (used.has(i) || !isInterior(i)) continue;
+      const nbrs = [...voronoi.neighbors(i)];
+      if (nbrs.length > 4) continue;
+      let best = -1, bd = Infinity;
+      for (const n of nbrs) {
+        if (used.has(n)) continue;
+        const d = dist2(pts[i], pts[n]);
+        if (d < bd) { bd = d; best = n; }
+      }
+      if (best === -1) continue;
+      used.add(i); used.add(best);
+      mergeInto.set(best, i);
+    }
+    let mergedSpots = [];
+    if (mergeInto.size) {
+      const next = [];
+      const victims = new Set(mergeInto.values());
+      for (let i = 0; i < pts.length; i++) {
+        if (victims.has(i)) continue;
+        const v = mergeInto.get(i);
+        if (v !== undefined) {
+          next.push([(pts[i][0] + pts[v][0]) / 2, (pts[i][1] + pts[v][1]) / 2]);
+          mergedSpots.push(next.length - 1);
+        } else next.push(pts[i]);
+      }
+      pts = next;
+      ({ voronoi } = computeVoronoi(pts, radius));
+      fullRelax(mergedSpots, voronoi, 2);
+      ({ voronoi } = computeVoronoi(pts, radius));
+    }
+
+    // -- step 2: relax area outliers (and their 1-ring) onto their centroids --
+    const areas = new Map();
+    for (let i = 0; i < pts.length; i++) {
+      if (!isInterior(i)) continue;
+      areas.set(i, polygonArea(voronoi.cellPolygon(i)));
+    }
+    const sorted = [...areas.values()].sort((a, b) => a - b);
+    const median = sorted[Math.floor(sorted.length / 2)] || 0;
+    const outliers = [];
+    for (const [i, a] of areas) {
+      if (a < median * minAreaRatio || a > median * maxAreaRatio) outliers.push(i);
+    }
+    if (outliers.length) fullRelax(outliers, voronoi, 1);
+
+    if (!mergeInto.size && !outliers.length) break;
   }
   return pts;
 }
@@ -308,10 +469,9 @@ export function relaxPointsInRadius(points, center, brushRadius, radius, strengt
     if (dist(points[i], center) > brushRadius) continue;
     const cell = voronoi.cellPolygon(i);
     if (!cell) continue;
-    let cx = 0, cy = 0;
-    for (const [x, y] of cell) { cx += x; cy += y; }
-    cx /= cell.length; cy /= cell.length;
-    out[i] = [points[i][0] + (cx - points[i][0]) * strength, points[i][1] + (cy - points[i][1]) * strength];
+    const c = cellCentroid(cell, radius);
+    if (!c) continue;
+    out[i] = [points[i][0] + (c[0] - points[i][0]) * strength, points[i][1] + (c[1] - points[i][1]) * strength];
   }
   return out;
 }
@@ -346,15 +506,32 @@ export function buildHexishFromPoints(points, { radius = 300, seed = 1, tileCoun
   const idOf = new Map(); // voronoi index -> tile id
   keep.forEach((v, i) => idOf.set(v, i));
 
+  const r2 = radius * radius;
   const tiles = keep.map((v, i) => {
-    const cell = voronoi.cellPolygon(v) || [];
-    const polygon = cell.slice(0, cell.length - 1) // d3 repeats first point
-      .map(([x, y]) => [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000]);
+    const raw = voronoi.cellPolygon(v) || [];
+    let cell = raw.slice(0, raw.length - 1); // d3 repeats first point
+    // Boundary cells extend to d3's square bounds; shave them to the crop
+    // disc so the map outline is an actual circle.
+    if (cell.some(([x, y]) => x * x + y * y > r2)) cell = clipToDisc(cell, radius);
+    const polygon = cell.map(([x, y]) => [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000]);
     return { id: i, center: [points[v][0], points[v][1]], polygon, neighbors: [], props: {} };
   });
+  // Two tiles stay neighbors only if they still share a border after the
+  // disc clip (Voronoi adjacency can survive on edges that were shaved off).
+  const shareBorder = (ta, tb) => {
+    let n = 0;
+    for (const p of ta.polygon) {
+      for (const q of tb.polygon) {
+        if ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 < 1e-4) { n++; break; }
+      }
+    }
+    return n >= 2;
+  };
   keep.forEach((v, i) => {
     for (const n of voronoi.neighbors(v)) {
-      if (idOf.has(n)) tiles[i].neighbors.push(idOf.get(n));
+      if (idOf.has(n) && shareBorder(tiles[i], tiles[idOf.get(n)])) {
+        tiles[i].neighbors.push(idOf.get(n));
+      }
     }
   });
 
@@ -411,16 +588,17 @@ export function generateHexishMap({
 } = {}) {
   const rng = new SeededRandom(seed);
   const points = sampleBlueNoisePoints(rng, { tileCount, radius, density });
-  let iterations = relaxation, damping = 0.35;
+  let iterations = relaxation, damping = 0.35, refine = 0;
   if (smoothing != null) {
-    // Scale iterations only; keep damping in the stable range. Cranking
-    // damping toward 1 makes boundary cells (clipped to the disc) oscillate
-    // instead of settle, so the knob would stop being monotonic. Lloyd
-    // relaxation converges to near-hexagonal interiors, so the top of the
-    // range naturally plateaus — that's the roundest a tiling gets.
-    iterations = Math.round(clamp(smoothing, 0, 1) * 8);   // 0 → 8 passes
+    // The knob drives two stages: damped whole-map Lloyd passes (cleans the
+    // bulk), then targeted refineHexishPoints passes (merges squarish cells
+    // and full-relaxes area outliers — the fixes plain Lloyd plateaus on).
+    const s = clamp(smoothing, 0, 1);
+    iterations = Math.round(s * 6);
     damping = 0.45;
+    refine = Math.round(s * 12);
   }
-  const relaxed = dampedLloydRelax(points, radius, iterations, damping);
+  let relaxed = dampedLloydRelax(points, radius, iterations, damping);
+  if (refine) relaxed = refineHexishPoints(relaxed, radius, { passes: refine });
   return buildHexishFromPoints(relaxed, { radius, seed, tileCount });
 }

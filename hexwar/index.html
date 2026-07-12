@@ -44,6 +44,7 @@
     <label>seed <input id="seedInput" type="number" value="7" style="width:70px"></label>
   </div>
   <div class="row" id="variantOpts"></div>
+  <div class="row" id="displayOpts"></div>
   <div class="row" id="customMapRow" style="display:none">
     <label><input type="checkbox" id="useCustomMap" checked> use my edited map (from level editor)</label>
   </div>
@@ -74,6 +75,8 @@
 <script type="module">
 import { createGame, RULESETS } from './games/index.js';
 import { AGENTS } from './ai/agents.js';
+import { buildContours, traceContourPath, defaultInset } from './core/contours.js';
+import { makeIsoView, buildIsoScene, buildCylinder } from './core/iso3d.js';
 
 const PLAYER_COLORS = ['#2b6cb0', '#dd6b20', '#2f855a', '#805ad5'];
 const canvas = document.getElementById('canvas');
@@ -88,6 +91,17 @@ let targets = [];
 let hoverTile = -1;
 let view = { scale: 1, x: 0, y: 0 };
 let aiTimer = null;
+
+// hexiso display settings (persisted): 2D contour style or 3D isometric view
+const ISO_DEFAULTS = { view: '2d', style: 'curved', insetScale: 1, rotation: -32, tilt: 0.55, zStep: 9, light: -125 };
+let isoUI = { ...ISO_DEFAULTS };
+try { isoUI = { ...ISO_DEFAULTS, ...JSON.parse(localStorage.getItem('hexwar:isoUI') || '{}') }; } catch (e) { /* ignore */ }
+const saveIsoUI = () => localStorage.setItem('hexwar:isoUI', JSON.stringify(isoUI));
+let contourCache = null;         // { map, inset, paths }
+let lastScene = null;            // { scene } for 3D picking
+
+const is3D = () => !!game && game.ruleset.key === 'hexiso' && isoUI.view === '3d';
+const elevOf = id => game.map.tile(id).props.elevation;
 
 // ── setup controls ──────────────────────────────────────────────────────────
 
@@ -121,6 +135,48 @@ function renderVariantOpts() {
     };
   }
   $('customMapRow').style.display = hasCustomMap(v) ? '' : 'none';
+  renderDisplayOpts();
+}
+
+function renderDisplayOpts() {
+  const holder = $('displayOpts');
+  holder.innerHTML = '';
+  if ($('variantSel').value !== 'hexiso') return;
+  const sel = (id, opts, val) => `<select id="${id}">` +
+    opts.map(([v, l]) => `<option value="${v}"${v === val ? ' selected' : ''}>${l}</option>`).join('') + '</select>';
+  const slider = (id, min, max, step, val, w) =>
+    `<input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}" style="width:${w}px">`;
+  let html = `<label>view ${sel('isoViewSel', [['2d', '2D map'], ['3d', '3D isometric']], isoUI.view)}</label>`;
+  if (isoUI.view === '2d') {
+    html += `<label>iso lines ${sel('isoStyleSel',
+      [['curved', 'curved'], ['boxes', 'straight'], ['arcs', 'arcs (old)']], isoUI.style)}</label>`;
+    if (isoUI.style !== 'arcs') html += `<label>line area ${slider('isoInset', 0.5, 2, 0.05, isoUI.insetScale, 70)}</label>`;
+  } else {
+    html += `<label>rotate ${slider('isoRot', -180, 180, 1, isoUI.rotation, 80)}</label>
+      <label>tilt ${slider('isoTilt', 0.2, 1, 0.05, isoUI.tilt, 60)}</label>
+      <label>height ${slider('isoZ', 2, 20, 1, isoUI.zStep, 60)}</label>
+      <label>light ${slider('isoLight', -180, 180, 1, isoUI.light, 60)}</label>`;
+  }
+  holder.innerHTML = html;
+  $('isoViewSel').onchange = () => {
+    isoUI.view = $('isoViewSel').value; saveIsoUI(); renderDisplayOpts();
+    if (game) { fitViewCurrent(); draw(); }
+  };
+  if ($('isoStyleSel')) $('isoStyleSel').onchange = () => {
+    isoUI.style = $('isoStyleSel').value; saveIsoUI(); renderDisplayOpts();
+    contourCache = null; if (game) draw();
+  };
+  if ($('isoInset')) $('isoInset').oninput = () => {
+    isoUI.insetScale = Number($('isoInset').value); saveIsoUI();
+    contourCache = null; if (game) draw();
+  };
+  for (const [id, key, refit] of [['isoRot', 'rotation', true], ['isoTilt', 'tilt', true],
+                                  ['isoZ', 'zStep', true], ['isoLight', 'light', false]]) {
+    if ($(id)) $(id).oninput = () => {
+      isoUI[key] = Number($(id).value); saveIsoUI();
+      if (game) { if (refit) fitViewCurrent(); draw(); }
+    };
+  }
 }
 renderVariantOpts();
 $('variantSel').addEventListener('change', () => { renderVariantOpts(); });
@@ -149,7 +205,8 @@ function newGame() {
   agents = [$('p0Sel').value, $('p1Sel').value]
     .map((name, i) => name === 'human' ? null : AGENTS[name](seed * 10 + i));
   selected = null; reach = new Map(); targets = [];
-  fitView();
+  contourCache = null; lastScene = null;
+  fitViewCurrent();
   renderStatic();
   draw();
   scheduleAI();
@@ -171,10 +228,37 @@ function fitView() {
     minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
     minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
   }
+  fitBox(minX, minY, maxX, maxY);
+}
+
+function fitBox(minX, minY, maxX, maxY) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
   const pad = 30;
   view.scale = Math.min((w - pad * 2) / (maxX - minX), (h - pad * 2) / (maxY - minY));
   view.x = w / 2 - (minX + maxX) / 2 * view.scale;
   view.y = h / 2 - (minY + maxY) / 2 * view.scale;
+}
+
+function currentIsoView() {
+  return makeIsoView({
+    rotation: isoUI.rotation * Math.PI / 180,
+    tilt: isoUI.tilt,
+    zStep: isoUI.zStep,
+    lightAngle: isoUI.light * Math.PI / 180
+  });
+}
+
+function fitViewCurrent() {
+  if (!is3D()) { fitView(); return; }
+  const scene = buildIsoScene(game.map, elevOf, currentIsoView());
+  fitBox(...scene.bounds);
+}
+
+/** Screen point -> tile id, honoring the active projection. */
+function screenToTile(sx, sy) {
+  const [wx, wy] = S2W(sx, sy);
+  if (is3D()) return lastScene ? lastScene.scene.pick([wx, wy]) : -1;
+  return game.map.tileAtPoint(wx, wy);
 }
 const W2S = p => [p[0] * view.scale + view.x, p[1] * view.scale + view.y];
 const S2W = (x, y) => [(x - view.x) / view.scale, (y - view.y) / view.scale];
@@ -186,6 +270,12 @@ function resize() {
   if (game) draw();
 }
 new ResizeObserver(resize).observe(canvas);
+window.addEventListener('resize', resize);
+// some embedded browsers miss the initial ResizeObserver tick — poll until sized
+const sizePoll = setInterval(() => {
+  if (canvas.width === 0 && canvas.clientWidth > 0) resize();
+  if (canvas.width > 0) clearInterval(sizePoll);
+}, 200);
 
 // ── rendering ───────────────────────────────────────────────────────────────
 
@@ -223,7 +313,26 @@ function drawPolygon(poly, fill, stroke, lineWidth = 1) {
 }
 
 function drawIsoLines() {
-  // curving contour lines on edges between tiles of different elevation
+  if (isoUI.style === 'arcs') { drawIsoArcs(); return; }
+  // continuous topo-style contour lines: one path per elevation half-level,
+  // guaranteed never to cross (see core/contours.js)
+  const inset = defaultInset(game.map) * isoUI.insetScale;
+  if (!contourCache || contourCache.map !== game.map || contourCache.inset !== inset) {
+    contourCache = { map: game.map, inset, paths: buildContours(game.map, elevOf, { inset }) };
+  }
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  const mode = isoUI.style === 'boxes' ? 'straight' : 'curved';
+  for (const p of contourCache.paths) {
+    const major = (p.level + 0.5) % 5 === 0; // index contour every 5th level
+    ctx.strokeStyle = major ? '#6d4f31' : '#8a6d4f';
+    ctx.lineWidth = major ? 1.8 : 1;
+    traceContourPath(ctx, p.points, p.closed, mode, W2S);
+    ctx.stroke();
+  }
+}
+
+function drawIsoArcs() {
+  // legacy renderer: disconnected per-edge arcs
   for (const [a, b] of game.map.allEdges()) {
     const ea = game.map.tile(a).props.elevation, eb = game.map.tile(b).props.elevation;
     const n = Math.abs(ea - eb);
@@ -284,10 +393,113 @@ function drawEdgeFeatures() {
   }
 }
 
+// ── 3D isometric rendering (hexiso) ─────────────────────────────────────────
+
+function shadeHexColor(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  const ch = v => Math.max(0, Math.min(255, Math.round(v * f)));
+  return `rgb(${ch((n >> 16) & 255)},${ch((n >> 8) & 255)},${ch(n & 255)})`;
+}
+
+function fillIsoPoly(poly, fill, stroke, lw = 1) {
+  ctx.beginPath();
+  poly.forEach((p, i) => { const s = W2S(p); i ? ctx.lineTo(s[0], s[1]) : ctx.moveTo(s[0], s[1]); });
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+
+function unitWorldRadius() {
+  return game.map.kind === 'hex'
+    ? game.map.meta.hexSize * 0.42
+    : (game.map.meta.radius || 300) / Math.sqrt(game.map.size) * 0.42;
+}
+
+function draw3D() {
+  const view3 = currentIsoView();
+  const scene = buildIsoScene(game.map, elevOf, view3);
+  lastScene = { scene };
+
+  let eLo = Infinity, eHi = -Infinity;
+  for (const t of game.map.tiles) {
+    eLo = Math.min(eLo, t.props.elevation); eHi = Math.max(eHi, t.props.elevation);
+  }
+  const span = Math.max(1, eHi - Math.max(0, eLo));
+  const topColor = e => {
+    if (e < 0) return e < -1 ? '#b9c9dd' : '#d3dde9'; // sunken tiles read as water
+    const f = Math.max(0, Math.min(1, e / span));
+    const mix = (a, b) => Math.round(a + (b - a) * f);
+    return `rgb(${mix(251, 224)},${mix(250, 204)},${mix(246, 160)})`;
+  };
+
+  const labels = [];
+  const selecting = selected && game.units.has(selected);
+
+  for (const id of scene.order) {
+    const t = game.map.tile(id), entry = scene.tiles.get(id);
+
+    for (const wall of entry.walls) {
+      const b = 0.58 + 0.42 * wall.shade;
+      fillIsoPoly(wall.poly, shadeHexColor('#c4b294', b), shadeHexColor('#c4b294', b * 0.8), 1);
+      if (wall.strata.length && view.scale * isoUI.zStep > 3.5) {
+        ctx.strokeStyle = 'rgba(94,72,48,.35)'; ctx.lineWidth = 1;
+        for (const [p, q] of wall.strata) {
+          const s1 = W2S(p), s2 = W2S(q);
+          ctx.beginPath(); ctx.moveTo(s1[0], s1[1]); ctx.lineTo(s2[0], s2[1]); ctx.stroke();
+        }
+      }
+    }
+
+    fillIsoPoly(entry.top, topColor(t.props.elevation), '#a8a191', 1);
+    if (selecting) {
+      if (reach.has(id)) fillIsoPoly(entry.top, 'rgba(43,108,176,.20)', 'rgba(43,108,176,.55)', 1);
+      if (targets.includes(id)) fillIsoPoly(entry.top, 'rgba(200,40,40,.14)', '#c82828', 2);
+    }
+    if (hoverTile === id) fillIsoPoly(entry.top, null, '#444', 1.6);
+    if (t.props.objective) {
+      const s = W2S(view3.project(t.center, entry.zTop));
+      star(s[0], s[1], Math.max(6, view.scale * 8), '#c9a227');
+    }
+
+    const unit = game.unitAt(id);
+    if (unit) {
+      const r = unitWorldRadius();
+      const hLevels = 13 / isoUI.zStep; // ~constant pixel height however tall the steps
+      const cyl = buildCylinder(view3, t.center, entry.zTop, r, hLevels, 8);
+      const base = PLAYER_COLORS[unit.owner];
+      for (const f of cyl.facets) {
+        fillIsoPoly(f.poly, shadeHexColor(base, 0.52 + 0.42 * f.shade));
+      }
+      fillIsoPoly(cyl.top, shadeHexColor(base, 1.14),
+        unit.id === selected ? '#111' : 'rgba(255,255,255,.8)', unit.id === selected ? 2.5 : 1.2);
+      labels.push({ unit, at: W2S(cyl.topCenter) });
+    }
+  }
+
+  // screen-space unit labels on top of everything
+  for (const { unit, at } of labels) {
+    const r = Math.max(7, view.scale * unitWorldRadius());
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${r}px sans-serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(game.unitType(unit).symbol, at[0], at[1] + 0.5);
+    ctx.textBaseline = 'alphabetic';
+    const bw = r * 2;
+    ctx.fillStyle = '#222'; ctx.fillRect(at[0] - bw / 2, at[1] - r - 7, bw, 3);
+    ctx.fillStyle = unit.hp > 50 ? '#38a169' : unit.hp > 25 ? '#d69e2e' : '#c53030';
+    ctx.fillRect(at[0] - bw / 2, at[1] - r - 7, bw * unit.hp / 100, 3);
+    if (unit.fortified) {
+      ctx.strokeStyle = '#555'; ctx.lineWidth = 1;
+      ctx.strokeRect(at[0] - bw / 2 - 2, at[1] - r - 9, bw + 4, 7);
+    }
+  }
+}
+
 function draw() {
   const w = canvas.clientWidth, h = canvas.clientHeight;
   ctx.clearRect(0, 0, w, h);
   if (!game) return;
+  if (is3D()) { draw3D(); renderStatus(); return; }
   const v = game.ruleset.key;
 
   for (const t of game.map.tiles) drawPolygon(t.polygon, tileFill(t), '#b9b4a8', 1);
@@ -482,8 +694,7 @@ function doAction(action) {
 canvas.addEventListener('click', ev => {
   if (!game || game.over || !isHuman(game.current)) return;
   const rect = canvas.getBoundingClientRect();
-  const [wx, wy] = S2W(ev.clientX - rect.left, ev.clientY - rect.top);
-  const tileId = game.map.tileAtPoint(wx, wy);
+  const tileId = screenToTile(ev.clientX - rect.left, ev.clientY - rect.top);
   if (tileId < 0) { clearSelection(); draw(); return; }
 
   if (selected && game.units.has(selected)) {
@@ -499,8 +710,7 @@ canvas.addEventListener('click', ev => {
 canvas.addEventListener('mousemove', ev => {
   if (!game) return;
   const rect = canvas.getBoundingClientRect();
-  const [wx, wy] = S2W(ev.clientX - rect.left, ev.clientY - rect.top);
-  const t = game.map.tileAtPoint(wx, wy);
+  const t = screenToTile(ev.clientX - rect.left, ev.clientY - rect.top);
   if (t !== hoverTile) { hoverTile = t; renderTileInfo(t); draw(); }
 });
 

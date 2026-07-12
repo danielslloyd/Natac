@@ -31,10 +31,25 @@ hexwar/
     map.js       TileMap abstraction + generators:
                    generateHexMap        — regular pointy-top hex grid
                    generateHexishMap     — Voronoi over blue-noise points,
-                                           optionally density-weighted
+                                           optionally density-weighted; cells
+                                           are clipped to the crop circle and
+                                           the smoothing knob layers damped
+                                           Lloyd passes with targeted
+                                           refinement (merge squarish cells,
+                                           full-relax area outliers)
                    buildHexishFromPoints, relaxPointsInRadius, addPoint —
                                            the point-editing primitives the
                                            level editor drives directly
+    contours.js  continuous, never-crossing iso lines: every tile keeps an
+                 inner polygon reserved for pieces, each edge gets a box
+                 2·inset deep where contours run lengthwise, and lines change
+                 direction inside the small triangle at each vertex; drawn
+                 straight ("boxes") or midpoint-smoothed ("curved")
+    iso3d.js     isometric projection + painter's-algorithm scene builder
+                 (extruded tile prisms, shaded walls with elevation strata,
+                 picking, low-poly cylinder pieces); every projection knob —
+                 rotation, tilt, height per level, light angle — is a slider
+                 in the UIs
     engine.js    Game: units, dual-budget Dijkstra movement, civ-style
                  combat, actions, turn/round loop, objectives, observe()
     los.js       per-tile-pair elevation line of sight
@@ -83,7 +98,7 @@ what makes the geometry-as-terrain variants work.
 | key | map | the twist |
 |---|---|---|
 | `stretch` | hexish | No terrain at all. Parts of the map are tiled more densely; since movement and range are strictly tile-counted, dense regions are slow and shorten weapon reach — difficult terrain made of pure geometry. |
-| `hexiso` | hex | Integer elevation per tile, drawn only as curving iso lines on edges. Movement spends tiles **and** iso-line crossings (per-type climb budgets), so cliffs wall off some units but not others. Ranged units toggle between simple N-tile range and true per-pair line of sight. |
+| `hexiso` | hex | Integer elevation per tile, drawn as continuous topo-style contour lines that never cross (every 5th level accented, like a real map). Movement spends tiles **and** iso-line crossings (per-type climb budgets), so cliffs wall off some units but not others. Ranged units toggle between simple N-tile range and true per-pair line of sight — and between the 2D contour map (curved or straight line styles, adjustable line area) and a full 3D isometric view where tiles are extruded prisms, cliff walls show elevation strata, and troops are low-poly cylinders. |
 | `civ` | hex or hexish (toggle) | Civilization V combat: terrain move costs and defense bonuses, zone of control, fortify, melee counterattacks and advance, ranged fire blocked by forest/hill unless shooting from a hill. |
 | `rift` | hex | Terrain lives on the **edges**: rivers (crossing eats the whole move, −25% attacking across) and impassable rifts, with a few bridges; Pioneers build more. Ranged fire ignores edges — canyons don't stop arrows. |
 | `surge` | hexish | Elevation plus a fully forecast tide on a 12-round cycle. Flooded tiles block land units and drown stragglers; Marines wade. Causeways open and close — the map itself is the changing battlefield. |
@@ -107,7 +122,11 @@ by hand — `stretch`, `hexiso`, `civ`. Not implemented for `rift`/`surge`
   point list after every stroke.
 - **Hex Iso** — **Raise**/**Lower** bump every tile in the brush by one
   elevation step; **Flatten to…** sets the brush to a chosen level. Iso lines
-  redraw live as you sculpt, exactly as the game renders them.
+  redraw live as you sculpt, exactly as the game renders them. The Display
+  section switches between the 2D contour map (curved / straight styles,
+  line-area slider) and the 3D isometric view — the brush works in 3D too,
+  picking tiles through the projection, so you can sculpt the terrain while
+  looking at it in relief.
 - **Civ** — pick a terrain from the palette (plains/forest/hill/mountain/
   water) and paint it on with the brush; toggle hex vs. hexish map style.
 
