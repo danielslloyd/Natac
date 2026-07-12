@@ -84,9 +84,8 @@
 import {
   generateHexMap, generateHexishMap, buildHexishFromPoints, relaxPointsInRadius, addPoint
 } from './core/map.js';
-import { dist } from './core/util.js';
+import { dist, SeededRandom, makeBlobField } from './core/util.js';
 import { serializeMap, deserializeMap } from './core/serialize.js';
-import { randomizeElevation, ELEVATION_MAX } from './games/hexiso.js';
 import { randomizeTerrain, TERRAIN } from './games/civ.js';
 
 const $ = id => document.getElementById(id);
@@ -100,12 +99,18 @@ let civMapStyle = 'hex';     // civ only
 let tool = null;
 let paintTerrain = 'plains'; // civ
 let flattenValue = 3;        // hexiso
+let levelBrushFirstTile = null;  // hexiso: level brush memory
+let colorFade = 0.8;         // hexiso: parameterized fade for gradient coloring
+
+const ELEVATION_MIN = -2;
+const ELEVATION_MAX = 20;
 
 let view = { scale: 1, x: 0, y: 0 };
 let dragging = false, panning = false, panFrom = null;
 let hoverWorld = [0, 0];
 let lastApply = 0;
 const THROTTLE_MS = 70;
+let linePoints = [];  // stretch line tool: collect points as the user drags
 
 const TERRAIN_COLORS = { plains: '#efe9d0', forest: '#b7cfa4', hill: '#dbc9a3', mountain: '#9a938c', water: '#bcd8ee' };
 const TERRAIN_GLYPH = { forest: '♣', hill: '⌒', mountain: '▲', water: '≈' };
@@ -118,14 +123,15 @@ const HINTS = {
     `the brush. RELAX nudges points inside the brush toward their own\n` +
     `cell's centroid each pass, smoothing a chaotic patch into even,\n` +
     `regular-ish cells without changing how many points are there.\n` +
-    `The dashed circle is the map boundary — points placed outside it\n` +
-    `never become tiles.`,
-  hexiso: `REGULAR hex grid with integer elevation 0–${ELEVATION_MAX}.\n` +
+    `LINE draws a freehand curve and scatters points along it. The dashed\n` +
+    `circle is the map boundary — points placed outside it never become tiles.`,
+  hexiso: `REGULAR hex grid with integer elevation ${ELEVATION_MIN}–${ELEVATION_MAX}.\n` +
     `RAISE/LOWER bump every tile inside the brush by one step; hold the\n` +
     `mouse down and sweep the brush to sculpt a ridge or a valley.\n` +
-    `FLATTEN sets every tile in the brush straight to the chosen level —\n` +
-    `good for carving a plateau or a ravine floor. The curving lines on\n` +
-    `tile edges are the same iso-line markers the game draws, live.`,
+    `FLATTEN sets every tile in the brush straight to the chosen level.\n` +
+    `LEVEL takes the first clicked tile's elevation and fades toward the\n` +
+    `brush edge. Tiles color: blue (negative), green→yellow→red (0–20).\n` +
+    `The curving lines on tile edges are iso-line markers drawn live.`,
   civ: `Pick a terrain from the palette, then click or drag to paint it onto\n` +
     `every tile inside the brush. Plains cost 1 move; forest/hill cost 2\n` +
     `and give +25% defense; mountains and water are impassable to land\n` +
@@ -201,6 +207,29 @@ function drawIsoLines() {
 
 function brushRadiusWorld() { return Number($('brushRadius').value); }
 
+function elevationColor(elev) {
+  // -2: darker blue, -1: light blue, 0: green, 20: red
+  // Gradient: green → yellow → red for 0–20
+  if (elev < -1.5) return `rgba(30, 80, 180, ${colorFade})`;  // darker blue
+  if (elev < -0.5) return `rgba(100, 150, 220, ${colorFade})`; // light blue
+  if (elev <= 0) return `rgba(144, 200, 100, ${colorFade})`;   // green
+  const normalized = Math.min(elev / ELEVATION_MAX, 1);
+  // green → yellow at 0.5, yellow → red at 1.0
+  if (normalized < 0.5) {
+    const t = normalized * 2; // 0 to 1 over green→yellow
+    const r = Math.round(144 + (255 - 144) * t);
+    const g = 200;
+    const b = Math.round(100 - 100 * t);
+    return `rgba(${r}, ${g}, ${b}, ${colorFade})`;
+  } else {
+    const t = (normalized - 0.5) * 2; // 0 to 1 over yellow→red
+    const r = 255;
+    const g = Math.round(200 - (200 - 100) * t);
+    const b = 0;
+    return `rgba(${r}, ${g}, ${b}, ${colorFade})`;
+  }
+}
+
 function draw() {
   const w = canvas.clientWidth, h = canvas.clientHeight;
   ctx.clearRect(0, 0, w, h);
@@ -215,7 +244,9 @@ function draw() {
   }
 
   for (const t of map.tiles) {
-    const fill = variant === 'civ' ? (TERRAIN_COLORS[t.props.terrain] || '#fbfaf6') : '#fbfaf6';
+    let fill = '#fbfaf6';
+    if (variant === 'civ') fill = TERRAIN_COLORS[t.props.terrain] || '#fbfaf6';
+    else if (variant === 'hexiso') fill = elevationColor(t.props.elevation);
     drawPolygon(t.polygon, fill, '#b9b4a8', 1);
   }
 
@@ -242,9 +273,23 @@ function draw() {
     }
   }
 
-  // brush preview
+  // brush preview and line tool visualization
   const s = W2S(hoverWorld);
-  if (variant === 'stretch' && tool === 'add') {
+  if (variant === 'stretch' && tool === 'line') {
+    // Draw the line being drawn
+    if (linePoints.length > 0) {
+      ctx.strokeStyle = '#2b6cb0'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      const p0 = W2S(linePoints[0]);
+      ctx.moveTo(p0[0], p0[1]);
+      for (let i = 1; i < linePoints.length; i++) {
+        const pi = W2S(linePoints[i]);
+        ctx.lineTo(pi[0], pi[1]);
+      }
+      ctx.lineTo(s[0], s[1]);
+      ctx.stroke();
+    }
+  } else if (variant === 'stretch' && tool === 'add') {
     ctx.beginPath(); ctx.arc(s[0], s[1], 3, 0, Math.PI * 2);
     ctx.strokeStyle = '#2b6cb0'; ctx.lineWidth = 1.4; ctx.stroke();
   } else {
@@ -312,7 +357,14 @@ function newMap() {
     const radius = Number($('optRadius').value) || 7;
     const hexSize = Number($('optHexSize').value) || 26;
     map = generateHexMap({ radius, hexSize });
-    for (const t of map.tiles) t.props.elevation = Math.floor(ELEVATION_MAX / 2);
+    // Initialize with noise pattern
+    const rng = new SeededRandom(seed * 13 + 5);
+    const worldR = radius * hexSize * 1.8;
+    const field = makeBlobField(rng, { blobs: 7, radius: worldR, sharpness: 1.6 });
+    for (const t of map.tiles) {
+      const val = Math.round(field(t.center[0], t.center[1]) * (ELEVATION_MAX - ELEVATION_MIN) + ELEVATION_MIN);
+      t.props.elevation = Math.max(ELEVATION_MIN, Math.min(ELEVATION_MAX, val));
+    }
     points = null;
   } else { // civ
     if (civMapStyle === 'hexish') {
@@ -360,23 +412,35 @@ function renderToolOpts() {
   const holder = $('toolOpts');
   holder.innerHTML = '';
   if (variant === 'stretch') {
-    if (!['add', 'remove', 'relax'].includes(tool)) tool = 'add';
+    if (!['add', 'remove', 'relax', 'line'].includes(tool)) tool = 'add';
     holder.appendChild(toolButton('add', 'Add points'));
     holder.appendChild(toolButton('remove', 'Erase points'));
     holder.appendChild(toolButton('relax', 'Relax brush'));
+    holder.appendChild(toolButton('line', 'Line'));
   } else if (variant === 'hexiso') {
-    if (!['raise', 'lower', 'flatten'].includes(tool)) tool = 'raise';
+    if (!['raise', 'lower', 'flatten', 'level'].includes(tool)) tool = 'raise';
     holder.appendChild(toolButton('raise', 'Raise'));
     holder.appendChild(toolButton('lower', 'Lower'));
     holder.appendChild(toolButton('flatten', 'Flatten to…'));
+    holder.appendChild(toolButton('level', 'Level brush'));
     if (tool === 'flatten') {
       const wrap = document.createElement('label');
-      wrap.innerHTML = `level <input type="range" id="flattenVal" min="0" max="${ELEVATION_MAX}" value="${flattenValue}"> ` +
+      wrap.innerHTML = `level <input type="range" id="flattenVal" min="${ELEVATION_MIN}" max="${ELEVATION_MAX}" value="${flattenValue}"> ` +
         `<span id="flattenValLabel">${flattenValue}</span>`;
       holder.appendChild(wrap);
       $('flattenVal').oninput = () => {
         flattenValue = Number($('flattenVal').value);
         $('flattenValLabel').textContent = flattenValue;
+      };
+    } else if (tool === 'level') {
+      const wrap = document.createElement('label');
+      wrap.innerHTML = `fade <input type="range" id="colorFadeVal" min="0" max="1" step="0.05" value="${colorFade}"> ` +
+        `<span id="colorFadeLabel">${colorFade.toFixed(2)}</span>`;
+      holder.appendChild(wrap);
+      $('colorFadeVal').oninput = () => {
+        colorFade = Number($('colorFadeVal').value);
+        $('colorFadeLabel').textContent = colorFade.toFixed(2);
+        draw();
       };
     }
   } else { // civ
@@ -408,17 +472,88 @@ function applyStretchTool(p) {
     points = filtered;
   } else if (tool === 'relax') {
     points = relaxPointsInRadius(points, p, r, map.meta.radius, 0.5);
+  } else if (tool === 'line') {
+    linePoints.push([...p]);
   }
   map = buildHexishFromPoints(points, { radius: map.meta.radius, seed: map.meta.seed, tileCount: points.length });
 }
 
+function scatterPointsAlongLine(linePoints) {
+  // Distribute points along the line at roughly even spacing
+  if (linePoints.length < 2) return;
+
+  // Compute total line length and segment lengths
+  let totalLen = 0;
+  const segments = [];
+  for (let i = 0; i < linePoints.length - 1; i++) {
+    const d = dist(linePoints[i], linePoints[i + 1]);
+    segments.push(d);
+    totalLen += d;
+  }
+
+  if (totalLen === 0) return;
+
+  // Choose spacing: approximately one point every 16-25 pixels
+  const spacing = 20;
+  const newPoints = [];
+
+  let distAlongLine = 0;
+  let nextPlacement = spacing;
+
+  for (let i = 0; i < linePoints.length - 1; i++) {
+    const p1 = linePoints[i];
+    const p2 = linePoints[i + 1];
+    const segLen = segments[i];
+
+    // While there are remaining points to place in this segment
+    while (nextPlacement < distAlongLine + segLen) {
+      const distIntoSegment = nextPlacement - distAlongLine;
+      const t = distIntoSegment / segLen;
+      const x = p1[0] + (p2[0] - p1[0]) * t;
+      const y = p1[1] + (p2[1] - p1[1]) * t;
+      newPoints.push([x, y]);
+      nextPlacement += spacing;
+    }
+    distAlongLine += segLen;
+  }
+
+  // Add to existing points
+  for (const p of newPoints) {
+    points = addPoint(points, p, 0);
+  }
+}
+
 function applyHexisoTool(p) {
   const r = brushRadiusWorld();
-  for (const t of map.tiles) {
-    if (dist(t.center, p) > r) continue;
-    if (tool === 'raise') t.props.elevation = Math.min(ELEVATION_MAX, t.props.elevation + 1);
-    else if (tool === 'lower') t.props.elevation = Math.max(0, t.props.elevation - 1);
-    else if (tool === 'flatten') t.props.elevation = flattenValue;
+  if (tool === 'level') {
+    // On first click, remember the tile and its elevation
+    let clickedTile = null;
+    let minDist = Infinity;
+    for (const t of map.tiles) {
+      const d = dist(t.center, p);
+      if (d < minDist) { minDist = d; clickedTile = t; }
+    }
+    if (clickedTile && minDist < r) {
+      levelBrushFirstTile = clickedTile;
+    }
+    if (!levelBrushFirstTile) return;
+    // Apply with fade-out from source elevation
+    const sourceElev = levelBrushFirstTile.props.elevation;
+    for (const t of map.tiles) {
+      const d = dist(t.center, p);
+      if (d > r) continue;
+      const fade = Math.max(0, 1 - d / r);
+      const targetElev = Math.round(sourceElev + (t.props.elevation - sourceElev) * (1 - fade));
+      t.props.elevation = Math.max(ELEVATION_MIN, Math.min(ELEVATION_MAX, targetElev));
+    }
+  } else {
+    levelBrushFirstTile = null;
+    for (const t of map.tiles) {
+      if (dist(t.center, p) > r) continue;
+      if (tool === 'raise') t.props.elevation = Math.min(ELEVATION_MAX, t.props.elevation + 1);
+      else if (tool === 'lower') t.props.elevation = Math.max(ELEVATION_MIN, t.props.elevation - 1);
+      else if (tool === 'flatten') t.props.elevation = flattenValue;
+    }
   }
 }
 
@@ -507,9 +642,13 @@ canvas.addEventListener('mousedown', ev => {
   const rect = canvas.getBoundingClientRect();
   const wp = S2W(ev.clientX - rect.left, ev.clientY - rect.top);
   if (ev.button === 0) {
-    dragging = true;
-    applyToolAt(wp);
-    lastApply = performance.now();
+    if (variant === 'stretch' && tool === 'line') {
+      linePoints = [wp];
+    } else {
+      dragging = true;
+      applyToolAt(wp);
+      lastApply = performance.now();
+    }
   } else {
     panning = true; panFrom = { x: ev.clientX, y: ev.clientY };
   }
@@ -520,13 +659,25 @@ window.addEventListener('mousemove', ev => {
   if (panning && panFrom) {
     view.x += ev.clientX - panFrom.x; view.y += ev.clientY - panFrom.y;
     panFrom = { x: ev.clientX, y: ev.clientY };
+  } else if (variant === 'stretch' && tool === 'line' && linePoints.length > 0) {
+    linePoints.push([...hoverWorld]);
   } else if (dragging) {
     const now = performance.now();
     if (now - lastApply > THROTTLE_MS) { applyToolAt(hoverWorld); lastApply = now; return; }
   }
   draw();
 });
-window.addEventListener('mouseup', () => { dragging = false; panning = false; panFrom = null; });
+window.addEventListener('mouseup', () => {
+  if (variant === 'stretch' && tool === 'line' && linePoints.length > 1) {
+    scatterPointsAlongLine(linePoints);
+    map = buildHexishFromPoints(points, { radius: map.meta.radius, seed: map.meta.seed, tileCount: points.length });
+    draw();
+  }
+  dragging = false;
+  panning = false;
+  panFrom = null;
+  linePoints = [];
+});
 canvas.addEventListener('contextmenu', ev => ev.preventDefault());
 canvas.addEventListener('wheel', ev => {
   ev.preventDefault();
