@@ -67,6 +67,36 @@ test('hexish map with density field: dense areas produce smaller cells', () => {
     `left (dense) cells should be much smaller: ${avg(left).toFixed(0)} vs ${avg(right).toFixed(0)}`);
 });
 
+test('hexish map: higher smoothing yields rounder, more even cells', () => {
+  // interior isoperimetric quotient (1 = circle, ~0.907 = regular hexagon);
+  // boundary cells stay irregular, so measure only well-interior cells.
+  const interiorRoundness = map => {
+    const rs = [];
+    for (const t of map.tiles) {
+      if (Math.hypot(t.center[0], t.center[1]) >= map.meta.radius * 0.7) continue;
+      let area = 0, perim = 0;
+      for (let i = 0; i < t.polygon.length; i++) {
+        const [x1, y1] = t.polygon[i], [x2, y2] = t.polygon[(i + 1) % t.polygon.length];
+        area += x1 * y2 - x2 * y1;
+        perim += Math.hypot(x2 - x1, y2 - y1);
+      }
+      if (perim > 0) rs.push((4 * Math.PI * Math.abs(area) / 2) / (perim * perim));
+    }
+    return rs.reduce((s, r) => s + r, 0) / rs.length;
+  };
+  const opts = { tileCount: 150, radius: 300, seed: 7 };
+  const rough = generateHexishMap({ ...opts, smoothing: 0 });
+  const round = generateHexishMap({ ...opts, smoothing: 1 });
+  assert.equal(round.kind, 'hexish');
+  // both stay valid, connected maps
+  for (const map of [rough, round]) {
+    const d = map.bfsFrom(0);
+    for (let i = 0; i < map.size; i++) assert.notEqual(d[i], -1, 'map must be connected');
+  }
+  assert.ok(interiorRoundness(round) > interiorRoundness(rough) + 0.02,
+    `smoothing should round cells: ${interiorRoundness(rough).toFixed(3)} -> ${interiorRoundness(round).toFixed(3)}`);
+});
+
 test('sharedEdge returns a real segment for adjacent tiles', () => {
   const map = generateHexMap({ radius: 2 });
   const t = map.tiles[0];

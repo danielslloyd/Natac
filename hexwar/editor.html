@@ -96,6 +96,8 @@ let variant = 'stretch';
 let map = null;
 let points = null;           // stretch only: raw point list, source of truth
 let civMapStyle = 'hex';     // civ only
+let hexisoMapStyle = 'hex';  // hexiso only: 'hex' (regular) | 'hexish' (irregular)
+let hexisoSmoothing = 0.5;   // hexiso irregular only: Lloyd roundness strength 0..1
 let tool = null;
 let paintTerrain = 'plains'; // civ
 let flattenValue = 3;        // hexiso
@@ -125,7 +127,9 @@ const HINTS = {
     `regular-ish cells without changing how many points are there.\n` +
     `LINE draws a freehand curve and scatters points along it. The dashed\n` +
     `circle is the map boundary — points placed outside it never become tiles.`,
-  hexiso: `REGULAR hex grid with integer elevation ${ELEVATION_MIN}–${ELEVATION_MAX}.\n` +
+  hexiso: `HEX grid (regular or irregular) with integer elevation ${ELEVATION_MIN}–${ELEVATION_MAX}.\n` +
+    `Pick a style under New map — irregular uses Voronoi cells; the\n` +
+    `ROUNDNESS slider smooths them toward even, hexagon-like shapes.\n` +
     `RAISE/LOWER bump every tile inside the brush by one step; hold the\n` +
     `mouse down and sweep the brush to sculpt a ridge or a valley.\n` +
     `FLATTEN sets every tile in the brush straight to the chosen level.\n` +
@@ -328,10 +332,24 @@ function renderNewMapOpts() {
       <label>tiles <input type="number" id="optTileCount" value="150" min="20" max="500"></label>
       <label>radius <input type="number" id="optRadius" value="300" min="100" max="800"></label>`;
   } else if (variant === 'hexiso') {
-    holder.innerHTML = `
-      <label>seed <input type="number" id="optSeed" value="7"></label>
-      <label>rings <input type="number" id="optRadius" value="7" min="2" max="14"></label>
+    const styleField = `<label>style <select id="optMapStyle">
+      <option value="hex">regular hex</option><option value="hexish">irregular</option></select></label>`;
+    const hexFields = `<label>rings <input type="number" id="optRadius" value="7" min="2" max="14"></label>
       <label>hex size <input type="number" id="optHexSize" value="26" min="10" max="60"></label>`;
+    const hexishFields = `<label>tiles <input type="number" id="optTileCount" value="150" min="20" max="500"></label>
+      <label>map radius <input type="number" id="optMapRadius" value="300" min="100" max="800"></label>
+      <label>roundness <input type="range" id="optSmoothing" min="0" max="1" step="0.05" value="${hexisoSmoothing}">
+        <span id="optSmoothingLabel">${hexisoSmoothing.toFixed(2)}</span></label>`;
+    holder.innerHTML = `<label>seed <input type="number" id="optSeed" value="7"></label>` + styleField +
+      (hexisoMapStyle === 'hex' ? hexFields : hexishFields);
+    $('optMapStyle').value = hexisoMapStyle;
+    $('optMapStyle').onchange = () => { hexisoMapStyle = $('optMapStyle').value; renderNewMapOpts(); };
+    if (hexisoMapStyle === 'hexish') {
+      $('optSmoothing').oninput = () => {
+        hexisoSmoothing = Number($('optSmoothing').value);
+        $('optSmoothingLabel').textContent = hexisoSmoothing.toFixed(2);
+      };
+    }
   } else { // civ
     const styleField = `<label>style <select id="optMapStyle">
       <option value="hex">regular hex</option><option value="hexish">hexish</option></select></label>`;
@@ -346,6 +364,20 @@ function renderNewMapOpts() {
   }
 }
 
+// Fills every tile's elevation from a seeded blob-noise field, in [MIN, MAX].
+// Works for either geometry: worldR comes from the map's own meta.
+function applyElevationNoise(map, seed) {
+  const worldR = map.kind === 'hexish'
+    ? map.meta.radius
+    : map.meta.radius * map.meta.hexSize * 1.8;
+  const rng = new SeededRandom(seed * 13 + 5);
+  const field = makeBlobField(rng, { blobs: 7, radius: worldR, sharpness: 1.6 });
+  for (const t of map.tiles) {
+    const val = Math.round(field(t.center[0], t.center[1]) * (ELEVATION_MAX - ELEVATION_MIN) + ELEVATION_MIN);
+    t.props.elevation = Math.max(ELEVATION_MIN, Math.min(ELEVATION_MAX, val));
+  }
+}
+
 function newMap() {
   const seed = Number($('optSeed').value) || 1;
   if (variant === 'stretch') {
@@ -354,17 +386,16 @@ function newMap() {
     map = generateHexishMap({ tileCount, radius, seed });
     points = map.meta.points.map(p => [...p]);
   } else if (variant === 'hexiso') {
-    const radius = Number($('optRadius').value) || 7;
-    const hexSize = Number($('optHexSize').value) || 26;
-    map = generateHexMap({ radius, hexSize });
-    // Initialize with noise pattern
-    const rng = new SeededRandom(seed * 13 + 5);
-    const worldR = radius * hexSize * 1.8;
-    const field = makeBlobField(rng, { blobs: 7, radius: worldR, sharpness: 1.6 });
-    for (const t of map.tiles) {
-      const val = Math.round(field(t.center[0], t.center[1]) * (ELEVATION_MAX - ELEVATION_MIN) + ELEVATION_MIN);
-      t.props.elevation = Math.max(ELEVATION_MIN, Math.min(ELEVATION_MAX, val));
+    if (hexisoMapStyle === 'hexish') {
+      const tileCount = Number($('optTileCount').value) || 150;
+      const mapRadius = Number($('optMapRadius').value) || 300;
+      map = generateHexishMap({ tileCount, radius: mapRadius, seed, smoothing: hexisoSmoothing });
+    } else {
+      const radius = Number($('optRadius').value) || 7;
+      const hexSize = Number($('optHexSize').value) || 26;
+      map = generateHexMap({ radius, hexSize });
     }
+    applyElevationNoise(map, seed);
     points = null;
   } else { // civ
     if (civMapStyle === 'hexish') {
@@ -387,9 +418,10 @@ function newMap() {
 
 function randomize() {
   if (!map || variant === 'stretch') return; // stretch: point editing IS the design tool
-  const seed = Number($('optSeed').value) || 1;
+  // re-roll with a fresh seed so the button actually varies the result
+  const seed = Math.floor(Math.random() * 1e9);
   if (variant === 'hexiso') {
-    randomizeElevation(map, seed, map.meta.radius * map.meta.hexSize * 1.8);
+    applyElevationNoise(map, seed);
   } else if (variant === 'civ') {
     const worldR = map.kind === 'hexish' ? map.meta.radius : map.meta.radius * map.meta.hexSize * 1.8;
     randomizeTerrain(map, seed, worldR);
@@ -613,6 +645,7 @@ function doImport(ev) {
         map = deserializeMap(json);
         points = null;
         if (v === 'civ') civMapStyle = map.kind === 'hexish' ? 'hexish' : 'hex';
+        if (v === 'hexiso') hexisoMapStyle = map.kind === 'hexish' ? 'hexish' : 'hex';
       }
       renderNewMapOpts();
       fitView();

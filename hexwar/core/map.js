@@ -404,10 +404,23 @@ export function generateHexishMap({
   radius = 300,
   seed = 1,
   density = null,
-  relaxation = 2   // damped Lloyd iterations (cleans cell shapes)
+  relaxation = 2,   // damped Lloyd iterations (cleans cell shapes)
+  smoothing = null  // optional 0..1 roundness knob; overrides `relaxation`.
+                    // higher = more/stronger Lloyd steps = rounder, more
+                    // regular (hexagon-like) cells. 0 = raw blue noise.
 } = {}) {
   const rng = new SeededRandom(seed);
   const points = sampleBlueNoisePoints(rng, { tileCount, radius, density });
-  const relaxed = dampedLloydRelax(points, radius, relaxation);
+  let iterations = relaxation, damping = 0.35;
+  if (smoothing != null) {
+    // Scale iterations only; keep damping in the stable range. Cranking
+    // damping toward 1 makes boundary cells (clipped to the disc) oscillate
+    // instead of settle, so the knob would stop being monotonic. Lloyd
+    // relaxation converges to near-hexagonal interiors, so the top of the
+    // range naturally plateaus — that's the roundest a tiling gets.
+    iterations = Math.round(clamp(smoothing, 0, 1) * 8);   // 0 → 8 passes
+    damping = 0.45;
+  }
+  const relaxed = dampedLloydRelax(points, radius, iterations, damping);
   return buildHexishFromPoints(relaxed, { radius, seed, tileCount });
 }
